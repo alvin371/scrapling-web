@@ -12,6 +12,7 @@ import redis
 
 sys.path.insert(0, "/worker")
 import dead_targets  # noqa: E402
+import threads_guard  # noqa: E402
 import tasks.threads_tasks as tt  # noqa: E402
 from config import settings, Settings  # noqa: E402
 
@@ -37,6 +38,12 @@ def _defaults(monkeypatch):
     monkeypatch.setattr(settings, "dead_parse_threshold", 3)
     monkeypatch.setattr(settings, "dead_parse_ttl_seconds", 86400)
     monkeypatch.setattr(settings, "dead_strike_window_seconds", 3 * 86400)
+    monkeypatch.setattr(settings, "threads_rate_per_min", 0)  # no sleeping in tests unless a test asks
+    # Older tests serve one fake page for every URL, canary included: no canary unless a test asks (guard()).
+    monkeypatch.setattr(settings, "threads_canary_username", "")
+    monkeypatch.setattr(settings, "threads_canary_ttl_seconds", 300)
+    monkeypatch.setattr(settings, "threads_block_pause_seconds", 900)
+    monkeypatch.setattr(settings, "threads_proxy", "")
 
 
 @pytest.fixture()
@@ -377,3 +384,217 @@ def test_32_pinned_versions_match_production():
     have = {l.split("==")[0].lower(): l.split("==")[1] for l in have.split() if "==" in l}
     drift = {k: (v, have.get(k)) for k, v in want.items() if have.get(k) != v}
     assert not drift, drift
+
+
+# -------------------------------------------------------- 33+. Threads guard ---
+PROFILE_SCRIPT = json.dumps({"require": [[0, 0, 0, [{"__bbox": {"require": [[0, 0, 0, [None, {"__bbox": {"result": {"data": {
+    "user": {"username": "threads", "follower_count": 1, "full_name": "Threads"}}}}}]]]}}]]]})
+EMPTY_PAGE = FakePage([], html="<html><title>Threads</title></html>")
+
+
+def install_router(monkeypatch, route):
+    """FakeSession whose page depends on the URL (route(url) -> FakePage); records URLs and session kwargs."""
+    calls, kwargs = [], []
+
+    class FakeSession:
+        def __init__(self, **kw):
+            kwargs.append(kw)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def get(self, url):
+            calls.append(url)
+            return route(url)
+
+    monkeypatch.setattr(tt, "FetcherSession", FakeSession)
+    return calls, kwargs
+
+
+@pytest.fixture()
+def guard(monkeypatch, use_conn):
+    monkeypatch.setattr(settings, "threads_canary_username", "threads")
+    return use_conn
+
+
+def canary_route(canary_ok, post_page=EMPTY_PAGE):
+    def route(url):
+        if url.rstrip("/").endswith("/@threads"):
+            return FakePage([PROFILE_SCRIPT]) if canary_ok else EMPTY_PAGE
+        return post_page
+    return route
+
+
+def strikes(r, target="alice/X", kind="parse"):
+    v = r.get(f"{dead_targets.strike_key('threads', 'post', target)}:{kind}")
+    return int(v) if v else 0
+
+
+def metric(r, event):
+    v = r.hget(threads_guard.METRICS_KEY, event)
+    return int(v) if v else 0
+
+
+def test_33_blocked_server_pauses_workers_without_dead_strike(monkeypatch, guard):
+    r = guard
+    calls, _ = install_router(monkeypatch, canary_route(canary_ok=False))
+    with pytest.raises(tt.ThreadsBlocked) as e:
+        tt.scrape_threads_post("alice", "X")
+    assert strikes(r) == 0 and r.get(dead_targets.dead_key("threads", "post", "alice/X")) is None
+    assert r.exists("rq:suspended") and 890 <= r.ttl("rq:suspended") <= 900
+    assert metric(r, "blocked") == 1 and metric(r, "canary_fail") == 1 and metric(r, "parse") == 0
+    assert len(calls) == 2  # the post, then the canary
+    # bka-revamp blocks a content when the scraper error names the post as gone; this one must not
+    for word in ("unavailable", "not found", "deleted", "private", "invalid"):
+        assert word not in str(e.value).lower()
+
+
+def test_34_healthy_canary_means_the_post_is_broken(monkeypatch, guard):
+    r = guard
+    calls, _ = install_router(monkeypatch, canary_route(canary_ok=True))
+    with pytest.raises(tt.ThreadsPostParseError):
+        tt.scrape_threads_post("alice", "X")
+    assert strikes(r) == 1 and not r.exists("rq:suspended")
+    assert metric(r, "parse") == 1 and metric(r, "canary_ok") == 1
+    # the canary answer is cached: a second broken post costs one request, not two
+    with pytest.raises(tt.ThreadsPostParseError):
+        tt.scrape_threads_post("alice", "X")
+    assert len(calls) == 3 and strikes(r) == 2
+
+
+def test_35_cached_blocked_canary_is_not_fetched_again(monkeypatch, guard):
+    r = guard
+    r.set(threads_guard.CANARY_KEY, "blocked", ex=60)
+    calls, _ = install_router(monkeypatch, canary_route(canary_ok=True))
+    with pytest.raises(tt.ThreadsBlocked):
+        tt.scrape_threads_post("alice", "X")
+    assert len(calls) == 1
+
+
+def test_36_canary_network_error_is_not_a_block(monkeypatch, guard):
+    r = guard
+
+    def route(url):
+        if url.endswith("/@threads"):
+            raise ConnectionError("reset")
+        return EMPTY_PAGE
+    install_router(monkeypatch, route)
+    with pytest.raises(tt.ThreadsPostParseError):
+        tt.scrape_threads_post("alice", "X")
+    assert strikes(r) == 1 and not r.exists("rq:suspended") and r.get(threads_guard.CANARY_KEY) is None
+
+
+def test_37_successful_post_counts_ok_and_never_checks_canary(monkeypatch, guard):
+    r = guard
+    calls, _ = install_router(monkeypatch, lambda url: ok_page())
+    forbid_browser(monkeypatch)
+    assert tt.scrape_threads_post("alice", "X")["likes"] == 5
+    assert calls == ["https://www.threads.net/@alice/post/X"]
+    assert metric(r, "ok") == 1 and metric(r, "request") == 1
+
+
+def test_38_unavailable_post_counts_and_strikes_as_before(monkeypatch, guard):
+    r = guard
+    install_router(monkeypatch, lambda url: FakePage([], url="https://www.threads.com/?error=invalid_post"))
+    with pytest.raises(tt.ThreadsPostUnavailable):
+        tt.scrape_threads_post("alice", "X")
+    assert strikes(r, kind="unavailable") == 1 and metric(r, "unavailable") == 1
+
+
+def test_39_empty_feed_page_with_blocked_canary_raises(monkeypatch, guard):
+    install_router(monkeypatch, canary_route(canary_ok=False))
+    with pytest.raises(tt.ThreadsBlocked):
+        tt.scrape_threads_posts("alice")
+
+
+def test_40_account_without_posts_is_still_an_empty_list(monkeypatch, guard):
+    r = guard
+    profile_only = FakePage([PROFILE_SCRIPT.replace('"threads"', '"alice"')])
+    calls, _ = install_router(monkeypatch, canary_route(canary_ok=False, post_page=profile_only))
+    assert tt.scrape_threads_posts("alice") == []
+    assert len(calls) == 1 and metric(r, "empty") == 1 and not r.exists("rq:suspended")
+
+
+def test_41_outside_rq_no_guard_old_behaviour(monkeypatch):
+    monkeypatch.setattr(settings, "threads_canary_username", "threads")
+    monkeypatch.setattr(dead_targets, "_conn", lambda: None)
+    calls, _ = install_router(monkeypatch, canary_route(canary_ok=False))
+    with pytest.raises(tt.ThreadsPostParseError):
+        tt.scrape_threads_post("alice", "X")
+    assert len(calls) == 1
+
+
+def test_42_rate_limit_spaces_requests_across_workers(monkeypatch, r):
+    """Two workers (separate connections, separate threads) share one schedule: 6 requests at 300/min
+    need >= 1.0 s (5 gaps of 200 ms) even though they run in parallel."""
+    import threading
+    import time as _t
+    monkeypatch.setattr(settings, "threads_rate_per_min", 300)
+    conns = [redis.Redis.from_url(R_URL), redis.Redis.from_url(R_URL)]
+    local = threading.local()
+    monkeypatch.setattr(dead_targets, "_conn", lambda: local.conn)
+    stamps = []
+
+    def worker(c):
+        local.conn = c
+        for _ in range(3):
+            threads_guard.wait_for_slot()
+            stamps.append(_t.monotonic())
+    start = _t.monotonic()
+    ts = [threading.Thread(target=worker, args=(c,)) for c in conns]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    stamps.sort()
+    assert stamps[-1] - start >= 0.95
+    gaps = [b - a for a, b in zip(stamps, stamps[1:])]
+    assert min(gaps) >= 0.15, gaps
+
+
+def test_43_rate_zero_never_waits(monkeypatch, use_conn):
+    import time as _t
+    t0 = _t.monotonic()
+    for _ in range(50):
+        threads_guard.wait_for_slot()
+    assert _t.monotonic() - t0 < 0.5 and not use_conn.exists(threads_guard.NEXT_SLOT_KEY)
+
+
+def test_44_rate_limiter_fails_open_when_redis_is_down(monkeypatch):
+    monkeypatch.setattr(settings, "threads_rate_per_min", 1)
+    monkeypatch.setattr(dead_targets, "_conn", lambda: redis.Redis(host="127.0.0.1", port=1, socket_connect_timeout=0.2))
+    threads_guard.wait_for_slot()  # must not raise nor sleep a minute
+
+
+def test_45_proxy_off_by_default_and_rotates_when_set(monkeypatch, guard):
+    _, kwargs = install_router(monkeypatch, lambda url: ok_page())
+    forbid_browser(monkeypatch)
+    tt.scrape_threads_post("alice", "X")
+    assert "proxy" not in kwargs[-1] and kwargs[-1]["impersonate"] == "chrome"
+    monkeypatch.setattr(settings, "threads_proxy", "http://p1:1, http://p2:2")
+    for _ in range(4):
+        tt.scrape_threads_post("alice", "X")
+    used = [k["proxy"] for k in kwargs[1:]]
+    assert sorted(set(used)) == ["http://p1:1", "http://p2:2"] and used[0] != used[1]
+
+
+def test_46_worker_stops_taking_jobs_while_suspended(use_conn):
+    """The pause relies on RQ's own suspension: a worker does not dequeue while rq:suspended exists."""
+    from rq import Queue, Worker
+    r = use_conn
+    q = Queue("default", connection=r)
+    q.enqueue("tasks.threads_tasks.scrape_threads_profile", username="x")
+    from rq.suspension import suspend
+    suspend(r, ttl=60)
+    w = Worker([q], connection=r)
+    assert w.work(burst=True) is False and q.count == 1
+
+
+def test_47_metrics_key_matches_api_contract():
+    import ast
+    import re
+    src = open("/app_src/services/dedup.py").read()  # mounted like test_27
+    assert f'THREADS_METRICS_KEY = "{threads_guard.METRICS_KEY}"' in src
+    events = ast.literal_eval(re.search(r"THREADS_EVENTS = (\([^)]*\))", src).group(1))
+    assert events == threads_guard.EVENTS

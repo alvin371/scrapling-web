@@ -5,6 +5,9 @@ Key layout MUST match worker/dead_targets.py (tests/test_contract.py asserts it)
 DEAD_PREFIX = "scrapling:dead"
 INFLIGHT_PREFIX = "scrapling:inflight"
 CLAIM_PREFIX = "claim:"
+# Threads guard counters, written by worker/threads_guard.py (METRICS_KEY, EVENTS) and served at /api/v1/metrics.
+THREADS_METRICS_KEY = "scrapling:metrics:threads:total"
+THREADS_EVENTS = ("request", "ok", "empty", "parse", "unavailable", "blocked", "canary_ok", "canary_fail")
 
 # RQ statuses meaning "this job will still produce a result".
 ACTIVE_RQ_STATUSES = {"queued", "started", "deferred", "scheduled"}

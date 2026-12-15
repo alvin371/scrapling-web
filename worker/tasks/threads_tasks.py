@@ -12,6 +12,8 @@ from scrapling.fetchers import FetcherSession
 from loguru import logger
 
 import dead_targets
+import threads_guard
+from threads_guard import ThreadsBlocked  # noqa: F401 — re-exported for callers and tests
 
 
 class ThreadsPostUnavailable(ValueError):
@@ -38,11 +40,22 @@ def _parse_bbox(data: dict, *path: str):
         return None
 
 
+def _get(url: str):
+    """Every Threads request goes through here: shared rate limit, optional proxy, request counter."""
+    threads_guard.wait_for_slot()
+    threads_guard.count("request")
+    with FetcherSession(**threads_guard.session_kwargs()) as s:
+        return s.get(url)
+
+
+def _raise_if_blocked(what: str) -> None:
+    """A page without data: if the canary is empty too, Threads refuses this server (not the target's fault)."""
+    if threads_guard.server_blocked(_get):
+        raise ThreadsBlocked(threads_guard.trip(f"no data for {what}, canary empty too"))
+
+
 def _fetch_page(username: str):
-    url = f"https://www.threads.net/@{username}"
-    with FetcherSession(impersonate="chrome", stealthy_headers=True) as s:
-        page = s.get(url)
-    return page
+    return _get(f"https://www.threads.net/@{username}")
 
 
 def scrape_threads_profile(username: str) -> dict:
@@ -117,6 +130,10 @@ def scrape_threads_posts(username: str, limit: int = 20) -> list[dict]:
 
     if not edges:
         logger.warning(f"[threads] No embedded post JSON found for {username}")
+        if not profile_user:
+            # Neither profile nor posts: a block looks like this (an empty account still has its profile).
+            _raise_if_blocked(f"@{username}")
+        threads_guard.count("empty")
         return []
 
     posts = []
@@ -182,6 +199,7 @@ def scrape_threads_posts(username: str, limit: int = 20) -> list[dict]:
             })
 
     logger.info(f"[threads] Extracted {len(posts)} posts for {username}")
+    threads_guard.count("ok")
     return posts[:limit]
 
 
@@ -397,11 +415,11 @@ def scrape_threads_post(username: str, post_code: str) -> dict:
     # threads.com and threads.net both work; prefer .net for consistency
     url = f"https://www.threads.net/@{username}/post/{post_code}"
     target = f"{username}/{post_code}"
-    with FetcherSession(impersonate="chrome", stealthy_headers=True) as s:
-        page = s.get(url)
+    page = _get(url)
 
     if "error=invalid_post" in str(getattr(page, "url", "") or ""):
         reason = f"Threads post unavailable (deleted/private/invalid): {url}"
+        threads_guard.count("unavailable")
         dead_targets.record_permanent_failure("threads", "post", target, "unavailable", reason)
         raise ThreadsPostUnavailable(reason)
 
@@ -438,10 +456,13 @@ def scrape_threads_post(username: str, post_code: str) -> dict:
                         result["views"] = exact_views
 
                 dead_targets.clear("threads", "post", target)
+                threads_guard.count("ok")
                 return result
         except (json.JSONDecodeError, TypeError, IndexError, KeyError):
             continue
 
+    _raise_if_blocked(f"post {target}")
     reason = f"Could not parse Threads post data: {url}"
+    threads_guard.count("parse")
     dead_targets.record_permanent_failure("threads", "post", target, "parse", reason)
     raise ThreadsPostParseError(reason)
