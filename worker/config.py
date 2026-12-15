@@ -50,5 +50,18 @@ class Settings(BaseSettings):
     dead_parse_ttl_seconds: int = 86400
     dead_strike_window_seconds: int = 3 * 86400  # strikes older than this are forgotten
 
+    # --- Threads guard (threads_guard.py): one IP serves every Threads request -------
+    # Requests per minute across all workers (0 = unlimited). 20/min = 28,800/day; on
+    # 2026-12-15 an hour at ~21/min (1,245 requests) went through without a block.
+    threads_rate_per_min: float = 20
+    # Profile checked when a page has no data, to tell "Threads refuses us" from "this post is broken".
+    threads_canary_username: str = "threads"
+    threads_canary_ttl_seconds: int = 300
+    # How long all workers stop taking jobs once Threads refuses us (RQ suspend; jobs stay queued).
+    threads_block_pause_seconds: int = 900
+    # Proxies for Threads only, comma-separated, rotated per request (empty = direct). Separate from
+    # SCRAPLING_PROXY, which Instagram already uses.
+    threads_proxy: str = ""
+
 
 settings = Settings()

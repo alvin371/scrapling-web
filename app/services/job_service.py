@@ -1,6 +1,7 @@
 import asyncio
 import time
 import uuid
+from datetime import datetime, timezone
 from fastapi import HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 from redis.asyncio import Redis
@@ -22,6 +23,16 @@ LOST_ERROR = "Job lost: its queue record expired or disappeared before the resul
 
 class _RedisUnavailable(Exception):
     pass
+
+
+def _fresh(ended: datetime | None) -> bool:
+    """True if a job that ended at ``ended`` (RQ stores naive UTC) is within the result cache TTL."""
+    ttl = settings.result_cache_ttl_seconds
+    if ttl <= 0 or ended is None:
+        return False
+    if ended.tzinfo is None:
+        ended = ended.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - ended).total_seconds() < ttl
 
 
 class JobService:
@@ -73,9 +84,9 @@ class JobService:
                         return await self._create_and_enqueue(data, queue, task_fn, kwargs)
                     await asyncio.sleep(0.05)
                     continue
-                existing = await self._active_job(conn, raw)
+                existing = await self._reusable_job(conn, raw)
                 if existing is not None:
-                    logger.info(f"[enqueue] reusing in-flight job {existing.id} for {ikey}")
+                    logger.info(f"[enqueue] reusing job {existing.id} ({existing.status.value}) for {ikey}")
                     return JobResponse.model_validate(existing)
                 if self._call(dedup.compare_and_set, conn, ikey, raw, claim, settings.dedup_claim_ttl_seconds):
                     return await self._create_claimed(conn, ikey, claim, data, queue, task_fn, kwargs)
@@ -112,15 +123,20 @@ class JobService:
         await self.repo.update_rq_job_id(job_record, rq_job.id)
         return JobResponse.model_validate(job_record)
 
-    async def _active_job(self, conn, raw: str) -> ScrapeJob | None:
-        """The scrape_jobs row ``raw`` if its RQ job is still queued/running, else None."""
+    async def _reusable_job(self, conn, raw: str) -> ScrapeJob | None:
+        """The scrape_jobs row ``raw`` if a new submission can share it, else None: its RQ job is still
+        queued/running, or it finished successfully less than RESULT_CACHE_TTL_SECONDS ago (the result is
+        handed out again instead of asking Threads for the same page; forbes asks for each Threads account
+        feed every ~8 minutes). A failed job is never reused."""
         try:
             job_id = uuid.UUID(raw)
         except ValueError:
             return None
         job = await self.repo.get_by_id(job_id)
-        if not job or not job.rq_job_id or job.status in (JobStatus.completed, JobStatus.failed):
+        if not job or not job.rq_job_id or job.status == JobStatus.failed:
             return None
+        if job.status == JobStatus.completed:
+            return job if _fresh(job.finished_at) else None
         rq_job = self._fetch_rq_job(job.rq_job_id, conn)
         if rq_job is None:
             return None
@@ -129,7 +145,11 @@ class JobService:
         except Exception:  # noqa: BLE001
             return None
         status = getattr(status, "value", status)
-        return job if status in dedup.ACTIVE_RQ_STATUSES else None
+        if status in dedup.ACTIVE_RQ_STATUSES:
+            return job
+        if status == "finished" and _fresh(rq_job.ended_at):
+            return job
+        return None
 
     @staticmethod
     def _call(fn, *args, **kwargs):

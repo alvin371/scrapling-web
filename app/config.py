@@ -70,6 +70,10 @@ class Settings(BaseSettings):
     inflight_ttl_seconds: int = 6 * 3600
     dedup_claim_ttl_seconds: int = 15     # a claim auto-expires if its request dies mid-enqueue
     dedup_claim_wait_seconds: float = 10.0  # waiters give up on a slow claim and fail open
+    # A submission for a target whose last job finished successfully less than this ago gets that job back
+    # (its result) instead of a new scrape. Needs dedup_inflight_jobs and must stay below inflight_ttl_seconds,
+    # whose key points at the last job. 0 = off. Cuts forbes' Threads feed polling (each account every ~8 min).
+    result_cache_ttl_seconds: int = 3600
 
 
 settings = Settings()

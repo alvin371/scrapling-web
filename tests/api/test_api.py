@@ -501,3 +501,93 @@ def test_68b_http_burst_100_concurrent_no_errors_one_job(conn):
     codes = [x.status_code for x in res]
     assert codes.count(201) == 100, {c: codes.count(c) for c in set(codes)}
     assert len({x.json()["job_id"] for x in res}) == 1
+
+
+# ------------------------------------------------------- result cache (69) ---
+def _finish_rq(conn, rq_job_id, ended):
+    set_status(conn, rq_job_id, "finished")
+    job = Job.fetch(rq_job_id, connection=conn)
+    job.ended_at = ended
+    job.save()
+
+
+async def _complete_row(job_id, finished_sql):
+    async with AsyncSessionLocal() as s:
+        await s.execute(text(f"UPDATE scrape_jobs SET status='completed', finished_at={finished_sql} WHERE id=:i"), {"i": job_id})
+        await s.commit()
+
+
+def test_69a_recently_finished_job_is_reused(conn):
+    from datetime import datetime, timezone
+    a = enqueue(post("alice", job_type=JobType.posts_detail), conn)
+    _finish_rq(conn, a.rq_job_id, datetime.now(timezone.utc))
+    b = enqueue(post("alice", job_type=JobType.posts_detail), conn)
+    assert b.id == a.id and queued(conn) == 0 and rows() == 1
+
+
+def test_69b_finished_job_older_than_ttl_is_not_reused(conn):
+    from datetime import datetime, timedelta, timezone
+    a = enqueue(post(), conn)
+    _finish_rq(conn, a.rq_job_id, datetime.now(timezone.utc) - timedelta(seconds=settings.result_cache_ttl_seconds + 60))
+    assert enqueue(post(), conn).id != a.id and queued(conn) == 1
+
+
+def test_69c_completed_row_within_ttl_is_reused_older_is_not(conn):
+    a = enqueue(post(), conn)
+    run(_complete_row(a.id, "now() - interval '10 minutes'"))
+    assert enqueue(post(), conn).id == a.id
+    run(_complete_row(a.id, "now() - interval '2 hours'"))
+    assert enqueue(post(), conn).id != a.id
+
+
+def test_69d_cache_off_never_reuses_finished_jobs(conn, monkeypatch):
+    from datetime import datetime, timezone
+    monkeypatch.setattr(settings, "result_cache_ttl_seconds", 0)
+    a = enqueue(post(), conn)
+    _finish_rq(conn, a.rq_job_id, datetime.now(timezone.utc))
+    assert enqueue(post(), conn).id != a.id
+
+
+def test_69e_recent_failure_is_never_reused(conn):
+    a = enqueue(post(), conn)
+    set_status(conn, a.rq_job_id, "failed")
+
+    async def fail():
+        async with AsyncSessionLocal() as s:
+            await s.execute(text("UPDATE scrape_jobs SET status='failed' WHERE id=:i"), {"i": a.id})
+            await s.commit()
+    run(fail())
+    assert enqueue(post(), conn).id != a.id
+
+
+def test_69f_cache_ttl_stays_below_inflight_ttl():
+    assert 0 <= settings.result_cache_ttl_seconds < settings.inflight_ttl_seconds
+
+
+# ------------------------------------------------------------- metrics (70) ---
+def test_70_metrics_endpoint_is_public_and_reports_guard_state(conn):
+    conn.hset(dedup.THREADS_METRICS_KEY, mapping={"ok": 7, "blocked": 1, "custom": 2})
+    conn.set("rq:suspended", 1, ex=120)
+    Queue("default", connection=conn).enqueue("tasks.threads_tasks.scrape_threads_profile", username="x")
+
+    async def f(c):
+        return await c.get("/api/v1/metrics")  # no API key
+    res = run(_http(f))
+    body = res.text
+    assert res.status_code == 200, body
+    assert 'scrapling_threads_events_total{event="ok"} 7' in body
+    assert 'scrapling_threads_events_total{event="blocked"} 1' in body
+    assert 'scrapling_threads_events_total{event="parse"} 0' in body
+    assert 'scrapling_threads_events_total{event="custom"} 2' in body
+    assert "scrapling_workers_suspended 1" in body
+    assert 'scrapling_queue_length{queue="default"} 1' in body
+    import re
+    secs = int(re.search(r"^scrapling_workers_suspended_seconds (\d+)$", body, re.M).group(1))
+    assert 100 <= secs <= 120
+
+
+def test_70b_metrics_without_data(conn):
+    async def f(c):
+        return await c.get("/api/v1/metrics")
+    body = run(_http(f)).text
+    assert "scrapling_workers_suspended 0" in body and 'scrapling_queue_length{queue="high"} 0' in body

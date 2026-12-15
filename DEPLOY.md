@@ -129,6 +129,12 @@ Set in the server `.env` (rendered from GitHub secrets / CI `ci.env`). Defaults 
 | `INFLIGHT_TTL_SECONDS` | `21600` | api | How long a submission is remembered as in flight (RQ status is still checked on every reuse). Keep >= the clients' give-up time. |
 | `RQ_RESULT_TTL` / `RQ_FAILURE_TTL` | `21600` / `259200` | api | How long finished / failed RQ jobs stay in Redis (RQ default for failed was 1 year). |
 | — | — | api | A poll (`GET /jobs/{id}`) of a pending/running job whose RQ record is gone fails it with `error` starting `Job lost:`; clients submit again (the next submission makes a new job). |
+| `RESULT_CACHE_TTL_SECONDS` | `3600` | api | A submission for a target whose last job **succeeded** less than this ago gets that job (and its result) back instead of a new scrape. 0 = off. Must stay below `INFLIGHT_TTL_SECONDS`. Added 2026-12-15: forbes asked for each Threads account feed every ~8 min (178×/day per account). |
+| `THREADS_RATE_PER_MIN` | `20` | worker | Threads requests per minute across **all** workers (shared Redis schedule); bursts of submissions become a queue. 0 = unlimited. 20/min = 28,800/day. |
+| `THREADS_CANARY_USERNAME` / `THREADS_CANARY_TTL_SECONDS` | `threads` / `300` | worker | When a Threads page has no data, this profile is checked (answer cached). Canary empty too = Threads refuses this server: no dead-target strike, workers paused. Empty username = old behaviour. |
+| `THREADS_BLOCK_PAUSE_SECONDS` | `900` | worker | Pause after a block, via RQ suspension (`rq:suspended`): workers stop taking jobs, jobs stay queued (clients keep polling, spend no attempts). End early: `redis-cli del rq:suspended`. |
+| `THREADS_PROXY` | empty | worker | Proxies for Threads only, comma-separated, rotated per request. Separate from `SCRAPLING_PROXY` (Instagram). |
+| — | — | api | `GET /api/v1/metrics` (public, Prometheus): `scrapling_threads_events_total{event}` (request, ok, empty, parse, unavailable, blocked, canary_ok, canary_fail), `scrapling_workers_suspended`, `scrapling_queue_length{queue}`. |
 
 Worker runs **2 replicas**; RQ gives each job to exactly one worker, and the worker never writes to Postgres.
 Worker logs go to stdout only (`docker service logs scrapling-web_worker`), capped by the json-file driver.
